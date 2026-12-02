@@ -5,8 +5,12 @@ internal sealed class GroundGait
 {
     private readonly GroundMoveSettings settings;
     private float phase;
-    private bool rightFoot;
     private bool running;
+    private long stepsTaken;
+
+    public bool IsRunning => running;
+    public double StepPosition => stepsTaken + (double)phase; // 偶数步左脚落地，奇数步右脚落地。
+    public float StepsPerSecond { get; private set; }
 
     // 绑定角色使用的步态速度阈值和步长参数。
     public GroundGait(GroundMoveSettings settings)
@@ -18,8 +22,9 @@ internal sealed class GroundGait
     public void Reset()
     {
         phase = 0f;
-        rightFoot = false;
         running = false;
+        stepsTaken = 0;
+        StepsPerSecond = 0f;
     }
 
     // 按地面实速切换走跑状态，用本帧估算的行进距离推进步相。
@@ -28,17 +33,18 @@ internal sealed class GroundGait
         float runExitSpeed = Mathf.Min(settings.RunExitSpeed, settings.RunEnterSpeed);
         running = running ? actualSpeed >= runExitSpeed : actualSpeed > settings.RunEnterSpeed;
 
-        float total = phase + actualSpeed * frameDuration / GetStepLength(actualSpeed);
+        float stepLength = GetStepLength(actualSpeed);
+        StepsPerSecond = actualSpeed / stepLength;
+        float total = phase + actualSpeed * frameDuration / stepLength;
         int completedSteps = Mathf.FloorToInt(total);
-        if ((completedSteps & 1) != 0)
-            rightFoot = !rightFoot;
-
+        stepsTaken += completedSteps;
         phase = total - completedSteps;
     }
 
     // 按主动转向的夹角正弦在中性倍率与承重脚对应的侧向倍率之间连续插值。
     public float GetLateralWeight(float signedTurn)
     {
+        bool rightFoot = (stepsTaken & 1L) != 0;
         bool insideFoot = rightFoot == (signedTurn > 0f);
         return Mathf.Lerp(1f, insideFoot ? 0.9f : 1.1f, Mathf.Abs(signedTurn));
     }

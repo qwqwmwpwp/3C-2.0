@@ -24,6 +24,7 @@ public sealed class GroundMovementMotor : MonoBehaviour
     public Vector3 PendingVelocityChange => pendingVelocityChange.GetValueOrDefault();
     public Quaternion CurrentOrPendingRotation => pendingRotation ?? body.rotation;
     public bool HasAppliedGroundMotion { get; private set; }
+    public float MinWalkableNormalY => Mathf.Cos(maxWalkableSlope * Mathf.Deg2Rad); // 移动接触与脚下探测共用的地面法线下限。
 
     // 缓存接收地面运动和提供接触的组件。
     private void Awake()
@@ -148,7 +149,7 @@ public sealed class GroundMovementMotor : MonoBehaviour
             return;
         }
 
-        float minNormalY = Mathf.Cos(maxWalkableSlope * Mathf.Deg2Rad);
+        float minNormalY = MinWalkableNormalY;
         for (int i = 0; i < collision.contactCount; i++)
         {
             ContactPoint contact = collision.GetContact(i);

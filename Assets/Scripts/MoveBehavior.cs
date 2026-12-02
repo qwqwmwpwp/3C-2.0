@@ -11,6 +11,7 @@ public sealed class MoveBehavior : BehaviorBase
     private readonly GroundMovementMotor motor;
     private readonly GroundMoveSettings settings;
     private readonly GroundGait gait;
+    private readonly LocomotionPlayback locomotion;
 
     private bool braking;
     private double? settledSince; // 首次观测到制动实速低于停速阈值的游戏时间。
@@ -18,13 +19,15 @@ public sealed class MoveBehavior : BehaviorBase
     private bool HasSettled => settledSince.HasValue && Time.timeAsDouble - settledSince.Value >= settings.SettleSeconds
         && motor.PendingVelocityChange.sqrMagnitude <= VelocityEpsilon * VelocityEpsilon;
 
-    // 绑定本角色的移动意图、电机与地面移动参数。
-    public MoveBehavior(IMoveIntent intent, GroundMovementMotor motor, GroundMoveSettings settings)
+    // 绑定本角色的移动意图、电机及按素材标定调速的走跑表现。
+    public MoveBehavior(IMoveIntent intent, GroundMovementMotor motor, GroundMoveSettings settings,
+        AnimationSystem animation, LocomotionAnimationSettings animationSettings = null)
         : base(BehaviorParts.LowerBody)
     {
         this.intent = intent ?? throw new ArgumentNullException(nameof(intent));
         this.motor = motor != null ? motor : throw new ArgumentNullException(nameof(motor));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        locomotion = new LocomotionPlayback(animation, animationSettings);
         gait = new GroundGait(settings);
     }
 
@@ -46,12 +49,12 @@ public sealed class MoveBehavior : BehaviorBase
         ResetGroundMovement();
     }
 
-    // 按本帧实速更新步态，用尚未执行的增量修正预测速度，再提交本帧控制。
+    // 用地面实速推进步态和动画节奏，再按预测速度计算本帧移动控制。
     public override void Update()
     {
         if (!motor.TryGetGround(out Vector3 groundNormal, out Vector3 tangentVelocity))
         {
-            ResetGroundMovement();
+            ResetGroundMovement(holdPose: true);
             return;
         }
 
@@ -60,7 +63,7 @@ public sealed class MoveBehavior : BehaviorBase
         bool hasIntent = worldIntent.sqrMagnitude > IntentEpsilonSquared && desiredDirection != Vector3.zero;
         if (!hasIntent && !motor.HasAppliedGroundMotion)
         {
-            ResetGroundMovement();
+            ResetGroundMovement(holdPose: true);
             return;
         }
 
@@ -73,9 +76,14 @@ public sealed class MoveBehavior : BehaviorBase
         float actualSpeed = tangentVelocity.magnitude;
         if (!motor.HasAppliedGroundMotion)
             gait.Reset();
+        double startStep = gait.StepPosition;
         gait.Observe(actualSpeed, motor.HasAppliedGroundMotion ? frameDuration : 0f);
 
         float stopSpeed = Mathf.Max(VelocityEpsilon, settings.StopSpeed);
+        // 句柄读到上一次采样的位置，用本步起点算倍率；本帧动画在行为更新后才推进。
+        locomotion.Update(gait.IsRunning, actualSpeed >= stopSpeed, startStep,
+            motor.HasAppliedGroundMotion ? gait.StepsPerSecond : 0f, frameDuration);
+
         if (braking && actualSpeed < stopSpeed)
         {
             // 末次制动已执行且持续停稳时，交给帧末退出判断，避免反复提交接触残速。
@@ -153,11 +161,12 @@ public sealed class MoveBehavior : BehaviorBase
         return (forward * longitudinalError + lateralError) * scale;
     }
 
-    // 撤销本次控制并重置步态，使再次接管从新的地面周期开始。
-    private void ResetGroundMovement()
+    // 释放物理控制及调速句柄；失去着地驱动时保持最后采样的姿势。
+    private void ResetGroundMovement(bool holdPose = false)
     {
         motor.EndGroundControl();
         braking = false;
+        locomotion.Reset(holdPose);
         settledSince = null;
         gait.Reset();
     }
