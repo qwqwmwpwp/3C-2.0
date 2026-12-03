@@ -49,9 +49,9 @@ public sealed class MoveBehavior : BehaviorBase
     // 当前有持续方向或尚未消费的短按时申请接管，判断阶段保留请求。
     public override bool CanEnter() => Held || NewPress;
 
-    // 正常退出同时等待刚体停稳与末步落地，其他行为仍可正式打断移动。
+    // 末步落地后留一次更新按最终脚位复查收步；其他行为仍可随时打断。
     public override bool CanExit(BehaviorExitRequest request) => request.IsInterruption ||
-        (!CanEnter() && !queued.HasValue && (!started || (!Gait.Moving && Stopped)));
+        (!CanEnter() && !queued.HasValue && (!started || (!Gait.Moving && !Gait.LandedThisFrame && Stopped)));
 
     // 进入时保留已记录的按下和待机脚位。
     protected override void OnStart()
@@ -63,7 +63,7 @@ public sealed class MoveBehavior : BehaviorBase
         settledSince = null;
     }
 
-    // 先消费本次输入，再计算物理控制，最后用同一运动规则规划落脚。
+    // 消费本次输入，逐步推进地面控制和换脚。
     public override void Update()
     {
         if (!motor.TryGetGround(out Vector3 normal, out Vector3 actual))
@@ -89,10 +89,10 @@ public sealed class MoveBehavior : BehaviorBase
         {
             if (!Gait.Moving)
             {
-                Gait.Continue(true, motor.CurrentOrPendingRotation);
+                Gait.Continue(true);
                 BeginTurn(direction, motor.CurrentOrPendingRotation, true);
             }
-            else if (Gait.Phase < GroundFootsteps.FreezePhase)
+            else if (Gait.Phase < GroundGait.LateStepPhase)
             {
                 // 早期连点共享本步的原始位移预算，方向可以更新。
                 if (Time.timeAsDouble >= tapUntil)
@@ -105,17 +105,17 @@ public sealed class MoveBehavior : BehaviorBase
                 queuedPressFacing = motor.CurrentOrPendingRotation;
             }
         }
-        // 按下沿在真实控制中只消费一次，预测复制已经取得的角速度。
+        // 每次按下只向转向控制提交一次。
         turn.SetPull(Held ? intent.WorldMoveIntent : Vector3.zero, pressInput, motor.CurrentOrPendingRotation, settings);
         if (Held || pressed)
         {
-            // 鞋底落点冻结后身体仍能转向，短步平移预算独立于身体朝向的响应速度。
+            // 末段新按下的方向可以变化，短步额度仍以按下时的身体朝向为准。
             if (queued.HasValue)
             {
                 queued = direction;
                 tapDistance = Mathf.Min(tapDistance, TapAllowance(direction, queuedPressFacing));
             }
-            if (Gait.Phase < GroundFootsteps.FreezePhase)
+            if (Gait.Phase < GroundGait.LateStepPhase)
             {
                 stepDirection = direction;
                 tapDistance = TapAllowance(direction, tapFacing);
@@ -206,7 +206,7 @@ public sealed class MoveBehavior : BehaviorBase
         return TapRequest(stepDirection, normal, RemainingTap(normal));
     }
 
-    // 按短步剩余距离限制速度，预测接续点按时也采用同一制动距离。
+    // 按短步剩余距离限制目标速度。
     private Vector3 TapRequest(Vector3 direction, Vector3 normal, float remaining)
     {
         float tapSpeed = Mathf.Sqrt(2f * Mathf.Max(0.01f, settings.BrakingAcceleration) * remaining);
@@ -217,7 +217,6 @@ public sealed class MoveBehavior : BehaviorBase
     private void TickSteps(ref Vector3 velocity, ref Quaternion facing, Vector3 normal, float actualSpeed, float dt)
     {
         float brakeDistance = actualSpeed * actualSpeed / (2f * Mathf.Max(0.01f, settings.BrakingAcceleration));
-        Vector3 root = motor.PhysicalPosition;
         while (dt > 0f)
         {
             Vector3 request = VelocityRequest(normal);
@@ -226,18 +225,15 @@ public sealed class MoveBehavior : BehaviorBase
             float twistBefore = turn.SupportTwist; // 用本段累计的有符号转角，低帧率下一次掉头也能保留转向侧。
             if (standing)
             {
-                IntegrateSegment(ref turn, ref velocity, ref facing, request, normal, dt, 1f, 0f, Gait.SwingLeft);
+                IntegrateSegment(ref velocity, ref facing, request, normal, dt);
                 Gait.Relax(dt, turn.SupportTwist - twistBefore);
                 return;
             }
             bool pivot = turn.HasHeading && actualSpeed < settings.WalkSpeed * 0.3f &&
-                (actualSpeed <= settings.StopSpeed || Mathf.Abs(turn.DesiredYaw(facing)) >= settings.PivotAngle);
+                (actualSpeed <= settings.StopSpeed || Mathf.Abs(turn.InputYawError(facing)) >= settings.PivotAngle);
             Gait.SetCadence(actualSpeed, braking, pivot, brakeDistance, brakingFromRun);
-            if (Gait.Feet.NeedsForecast(Gait.Phase))
-                PlanLanding(root, velocity, facing, request, normal);
             float slice = Gait.PhaseRate > 0f ? Mathf.Min(dt, Gait.RemainingSeconds) : dt;
-            root += IntegrateSegment(ref turn, ref velocity, ref facing, request, normal, slice,
-                Gait.Phase, Gait.PhaseRate, Gait.SwingLeft);
+            IntegrateSegment(ref velocity, ref facing, request, normal, slice);
             Gait.FollowTurn(turn.SupportTwist - twistBefore, slice);
             if (!Gait.Advance(ref dt))
                 return;
@@ -246,9 +242,9 @@ public sealed class MoveBehavior : BehaviorBase
             {
                 Vector3 next = Held ? intent.WorldMoveIntent.normalized : queued.Value;
                 bool tapped = queued.HasValue;
-                float prepaidAngle = QueuedTurnCost(turn);
+                float prepaidAngle = tapped ? Mathf.Max(0f, turn.UsedAngle - queuedAtAngle) : 0f;
                 queued = null;
-                Gait.Continue(tapped && !(Held && intent.RunRequested && Gait.Running), facing);
+                Gait.Continue(tapped && !(Held && intent.RunRequested && Gait.Running));
                 BeginTurn(next, tapped ? queuedPressFacing : facing, tapped, prepaidAngle);
                 if (tapped)
                 {
@@ -260,62 +256,33 @@ public sealed class MoveBehavior : BehaviorBase
             {
                 turn.Begin(false, Gait.SwingLeft);
                 if (braking && brakeDistance > settings.TapDistance && !Gait.StopClip)
-                    Gait.Continue(false, facing);
+                    Gait.Continue(false);
                 else if (braking)
                     TryGather(facing);
             }
         }
     }
 
-    // 本次末段点按提前转过的角度计入接续步，实控和预测共用同一预算。
-    private float QueuedTurnCost(GroundTurnStep current) =>
-        queued.HasValue ? Mathf.Max(0f, current.UsedAngle - queuedAtAngle) : 0f;
-
-    // 复制当前单步预测触地和换重位置，预测不会消费真实输入、角度或脚位。
-    private void PlanLanding(Vector3 root, Vector3 velocity, Quaternion facing, Vector3 request, Vector3 normal)
-    {
-        GroundTurnStep forecast = turn;
-        float remaining = Mathf.Min(2f, Gait.RemainingSeconds);
-        Vector3 travel = IntegrateSegment(ref forecast, ref velocity, ref facing, request, normal,
-            remaining, Gait.Phase, Gait.PhaseRate, Gait.SwingLeft);
-        Quaternion landingFacing = facing;
-        bool nextPowered = queued.HasValue || Held;
-        Vector3 direction = Held ? intent.WorldMoveIntent.normalized : queued.GetValueOrDefault();
-        forecast.Begin(nextPowered, !Gait.SwingLeft, QueuedTurnCost(forecast));
-        Vector3 nextRequest = Held ? request : Vector3.zero;
-        if (!Held && queued.HasValue)
-            nextRequest = TapRequest(direction, normal, TapAllowance(direction, queuedPressFacing));
-        Vector3 follow = IntegrateSegment(ref forecast, ref velocity, ref facing, nextRequest, normal,
-            Gait.SupportSeconds, 0f, Gait.PhaseRate, !Gait.SwingLeft);
-        if (!Held && !braking)
-        {
-            float left = RemainingTap(normal);
-            travel = Vector3.ClampMagnitude(travel, left);
-            if (!queued.HasValue)
-                follow = Vector3.ClampMagnitude(follow, Mathf.Max(0f, left - travel.magnitude));
-        }
-        float allowed = motor.ForecastTravelFraction(travel + follow);
-        Gait.Feet.Plan(root + travel * allowed, landingFacing, follow * allowed, facing, Gait.NextLanding);
-    }
-
-    // 实际控制和落脚预测用相同子步积分，步相同时控制转角、速度和发力。
-    private Vector3 IntegrateSegment(ref GroundTurnStep control, ref Vector3 velocity, ref Quaternion facing,
-        Vector3 request, Vector3 normal, float seconds, float phase, float rate, bool swingLeft)
+    // 逐子步推进身体，把同一段平均切向速度和有符号转角交给当时的摆动脚。
+    private void IntegrateSegment(ref Vector3 velocity, ref Quaternion facing,
+        Vector3 request, Vector3 normal, float seconds)
     {
         int slices = Mathf.Clamp(Mathf.CeilToInt(seconds / 0.02f), 1, 100);
         float dt = seconds / slices;
         bool runRequested = Held && intent.RunRequested;
-        Vector3 travel = Vector3.zero;
+        float phase = Gait.Moving ? Gait.Phase : 1f;
         for (int i = 0; i < slices; i++)
         {
             Vector3 before = velocity;
-            control.Integrate(ref velocity, ref facing, request, normal, Gait, settings, phase, swingLeft, runRequested, dt);
-            travel += (before + velocity) * (0.5f * dt);
-            phase = Mathf.Clamp01(phase + dt * rate);
-            if (i + 1 < slices && control.CanCoast(velocity, request, facing))
-                return travel + velocity * ((slices - i - 1) * dt);
+            float twistBefore = turn.SupportTwist;
+            turn.Integrate(ref velocity, ref facing, request, normal, Gait, settings, phase, Gait.SwingLeft, runRequested, dt);
+            if (Gait.Moving)
+            {
+                float endPhase = Mathf.Clamp01(phase + dt * Gait.PhaseRate);
+                Gait.GuideSwing((before + velocity) * 0.5f, facing, normal, turn.SupportTwist - twistBefore, phase, endPhase, dt);
+                phase = endPhase;
+            }
         }
-        return travel;
     }
 
     // 在真实停点复核两脚站距，每侧最多补一次，可行走面只有单脚宽时保留该支撑。
@@ -332,7 +299,7 @@ public sealed class MoveBehavior : BehaviorBase
             gatheredLeft = true;
         else
             gatheredRight = true;
-        Gait.Gather(left, facing);
+        Gait.Gather(left);
         turn.Begin(false, left);
         return true;
     }

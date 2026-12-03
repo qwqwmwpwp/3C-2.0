@@ -149,7 +149,7 @@ public sealed class FootHeightRigDriver : MonoBehaviour
     private int solvedFrame = -1, observedFrame = -1;
     private bool calibratedClips;
 
-    // 使用同角色 Avatar 的基础动画流一次性取得有效步长和鞋底触地参考。
+    // 在角色自身的基础动画流中标定有效走跑步长。
     internal void CalibrateClips(PlayableGraph graph, AnimationPlayableOutput output, Playable basePose,
         Animator animator, IReadOnlyDictionary<string, AnimationClip> clips)
     {
@@ -159,14 +159,10 @@ public sealed class FootHeightRigDriver : MonoBehaviour
         calibratedClips = true;
     }
 
-    // 在未加约束的姿势上读取角色局部水平位置和鞋尖朝向。
-    internal FootLanding ReadLanding(bool left)
+    // 读取鞋底沿角色前轴的位置，以世界米计量动画承重期间的后移。
+    internal float ReadSoleForward(bool left)
     {
-        Foot foot = left ? leftFoot : rightFoot;
-        Quaternion inverse = Quaternion.Inverse(transform.rotation);
-        Vector3 local = inverse * (Center(foot) - transform.position);
-        Vector3 heading = inverse * Heading(foot);
-        return new FootLanding(local.x, local.z, Mathf.Atan2(heading.x, heading.z) * Mathf.Rad2Deg);
+        return Vector3.Dot(Center(left ? leftFoot : rightFoot) - transform.position, transform.forward);
     }
 
     // 将包生成的同步与约束作业串接在基础姿势之后，交给播放器的同一个输出。

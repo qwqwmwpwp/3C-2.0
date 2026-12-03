@@ -7,19 +7,32 @@ internal struct GroundFootPose
     internal float Yaw, LegYaw, TiltWeight, Roll;
 }
 
-// 依据单步内的实际转角规划有限偏移，分开维护预测落点和每只脚真正踩实的位置。
+// 维护每只脚的摆动姿态和踩实后的地面接触。
 internal sealed class GroundFootsteps
 {
-    internal const float FreezePhase = 0.72f;
+    private const float SwingResponseSeconds = 0.05f;
+    private const float StrideGain = 0.45f;
+    private const float SideGain = 0.35f;
+    private const float YawGain = 0.3f;
+    private const float PlantHeightTolerance = 0.065f; // 沿用角色原有的踩实高度容差，单位为米。
 
     // 保存行为可用的地面支撑和跨摆动、承重交接的连续偏移。
     private sealed class Foot
     {
         internal FootContact Support;
-        internal bool Observed, Capture, Landing, Replanting;
+        internal bool Observed, Capture, Replanting;
         internal Vector3 Entry, Applied; // 角色局部水平轴，单位为世界米。
         internal float EntryYaw, AppliedYaw, PlantBodyAngle;
         internal float Roll, LegYaw, EntryRoll, LastSupportTwist, ReplantPhase;
+        internal Vector3 SwingVelocity, SwingOffset; // 相对原动画的局部水平速度和本步新增位移。
+        internal float SwingYawRate, SwingYaw; // 附加偏航速度（度/秒）及本步累计角度。
+
+        // 新的摆动单独积分，上一阶段的可见姿态由 Entry 渐退。
+        internal void ResetSwing()
+        {
+            SwingVelocity = SwingOffset = Vector3.zero;
+            SwingYawRate = SwingYaw = 0f;
+        }
 
         // 保存上一阶段实际使用的偏移，使新阶段从同一姿势开始。
         internal void Handover()
@@ -34,10 +47,11 @@ internal sealed class GroundFootsteps
         internal void Clear()
         {
             Support = default;
-            Observed = Capture = Landing = Replanting = false;
+            Observed = Capture = Replanting = false;
             Roll = LegYaw = EntryRoll = LastSupportTwist = ReplantPhase = 0f;
             Entry = Applied = Vector3.zero;
             EntryYaw = AppliedYaw = 0f;
+            ResetSwing();
         }
     }
 
@@ -45,16 +59,10 @@ internal sealed class GroundFootsteps
     private readonly GroundMoveSettings settings;
     internal readonly FootGroundProbe Probe;
     private readonly Foot left = new Foot(), right = new Foot();
-    private bool swingLeft, nextLeft = true, hasForecast;
-    private Transform liftFrame;
-    private Vector3 liftForward, supportTravel, supportHeading;
-    private float turn, idleRelease;
-    private FootContact plannedLanding;
-    private float landingRootFromShoe, landingYawAllowance;
-    private Vector3 swingOffset;
-    private float swingYaw;
+    private bool swingLeft, nextLeft = true;
+    private float idleRelease;
     internal bool Tracking { get; private set; }
-    internal bool Ready => left.Support.Valid || right.Support.Valid;
+    private bool HasSupport => left.Support.Valid || right.Support.Valid;
 
     // 绑定角色脚下的物理场景和匹配上限。
     internal GroundFootsteps(GroundMovementMotor motor, GroundMoveSettings settings, FootGroundProbe probe)
@@ -64,17 +72,12 @@ internal sealed class GroundFootsteps
         Probe = probe;
     }
 
-    // 初始站位提供与视觉 IK 无关的行为支撑，动画求值后会以实际鞋底位置替换。
+    // 开始观测站姿，传送后丢弃远处的足印；尚未采到接触时保留待交接的姿态。
     internal void Stand()
     {
-        if (NearBody(left.Support) || NearBody(right.Support))
-            return;
-        Clear();
+        if (HasSupport && !NearBody(left.Support) && !NearBody(right.Support))
+            Clear();
         Tracking = true;
-        Transform root = motor.transform;
-        float width = Mathf.Max(0.03f, settings.StanceHalfWidth);
-        Probe.TryContact(root.position + root.rotation * new Vector3(-width, 0f, 0.24f), root.forward, out left.Support);
-        Probe.TryContact(root.position + root.rotation * new Vector3(width, 0f, -0.24f), root.forward, out right.Support);
     }
 
     // 校验原支撑仍位于角色附近，传送和地面销毁后重新建脚位。
@@ -83,69 +86,65 @@ internal sealed class GroundFootsteps
     // 先考虑当前站姿的支撑和目标方向，再决定第一只摆动脚。
     internal bool ChooseLeft(Vector3 direction)
     {
-        if (!left.Support.Valid || !right.Support.Valid)
-            return !left.Support.Valid;
+        FootContact leftBase = left.Support, rightBase = right.Support;
+        if (!HasSupport)
+        {
+            // 首次着地可按站姿选脚，这两个试探点不写入承重足印。
+            Transform root = motor.transform;
+            float width = Mathf.Max(0.03f, settings.StanceHalfWidth);
+            Probe.TryContact(root.position + root.rotation * new Vector3(-width, 0f, 0.24f), root.forward, out leftBase);
+            Probe.TryContact(root.position + root.rotation * new Vector3(width, 0f, -0.24f), root.forward, out rightBase);
+        }
+        if (!leftBase.Valid || !rightBase.Valid)
+            return !leftBase.Valid;
         float side = Vector3.Dot(direction, motor.transform.right);
         if (Mathf.Abs(side) > 0.45f)
             return side < 0f;
-        float front = Vector3.Dot(left.Support.Point - right.Support.Point, direction);
+        float front = Vector3.Dot(leftBase.Point - rightBase.Point, direction);
         return Mathf.Abs(front) > 0.04f ? front < 0f : nextLeft;
     }
 
-    // 在支撑物的坐标系记录抬脚朝向，站在转台上不会凭平台旋转产生转向偏移。
-    internal void Begin(bool leftSwings, Quaternion facing)
+    // 抬脚时释放上一处支撑，承接离地前实际显示的姿势。
+    internal void Begin(bool leftSwings)
     {
         swingLeft = leftSwings;
         nextLeft = !leftSwings;
         Foot swing = swingLeft ? left : right;
         swing.Handover();
-        swing.Replanting = swing.Landing = false;
-        liftFrame = motor.SupportFrame;
-        Vector3 forward = facing * Vector3.forward;
-        liftForward = liftFrame ? liftFrame.InverseTransformDirection(forward) : forward;
-        plannedLanding = default;
-        hasForecast = false;
-        swingOffset = Vector3.zero;
-        turn = swingYaw = idleRelease = 0f;
+        swing.ResetSwing();
+        swing.Support = default;
+        swing.Observed = swing.Replanting = false;
+        idleRelease = 0f;
     }
 
-    // 临近落地时保留支撑面上的既定落点，身体仍可独立调整朝向。
-    internal bool NeedsForecast(float phase) => !hasForecast || phase < FreezePhase;
-
-    // 将触地后承重期间的位移、朝向转换到预计触地身体坐标，末段冻结已形成的趋势。
-    internal void Plan(Vector3 landingRoot, Quaternion landingFacing, Vector3 followTravel, Quaternion followFacing,
-        FootLanding authored)
+    // 每个运动子步只积分一次附加速度，保留本步末段已经形成的脚位和鞋尖方向。
+    internal void AdvanceSwing(Vector3 velocityError, float turnRate, float startPhase, float endPhase, float dt)
     {
-        Vector3 forward = landingFacing * Vector3.forward;
-        Vector3 start = liftFrame ? liftFrame.TransformDirection(liftForward) : liftForward;
-        turn = Vector3.SignedAngle(Vector3.ProjectOnPlane(start, Vector3.up), forward, Vector3.up);
-        Quaternion inverse = Quaternion.Inverse(landingFacing);
-        supportTravel = inverse * Vector3.ProjectOnPlane(followTravel, Vector3.up);
-        supportHeading = inverse * (followFacing * Vector3.forward);
-        hasForecast = true;
-        // FootContact 将预计鞋底位置和鞋尖存入落点所属表面的局部坐标。
-        Vector3 fromRoot = authored.Offset + swingOffset;
-        Vector3 projected = landingRoot + landingFacing * fromRoot;
-        Vector3 shoeForward = landingFacing * (Quaternion.AngleAxis(authored.Yaw + swingYaw, Vector3.up) * Vector3.forward);
-        if (Probe.TryContact(projected, shoeForward, out plannedLanding))
-        {
-            landingRootFromShoe = Vector3.SignedAngle(Vector3.ProjectOnPlane(plannedLanding.Forward, Vector3.up), forward, Vector3.up);
-            // 额外转身造成的鞋底偏差是以身体为圆心的弦长，限于本角色允许的脚部修正范围。
-            float reach = Mathf.Min(settings.StandingReach, settings.TurnFootBias);
-            float radius = Mathf.Max(0.001f, fromRoot.magnitude);
-            landingYawAllowance = 2f * Mathf.Asin(Mathf.Clamp01(reach / (2f * radius))) * Mathf.Rad2Deg;
-        }
-    }
+        Foot foot = swingLeft ? left : right;
+        Vector3 target = new Vector3(velocityError.x * SideGain, 0f, velocityError.z * StrideGain);
+        float yawLimit = Mathf.Max(0f, settings.TurnFootYaw);
+        float maxRate = yawLimit / (2f * SwingResponseSeconds);
+        float targetRate = Mathf.Clamp(turnRate * YawGain, -maxRate, maxRate);
+        float response = 1f - Mathf.Exp(-dt / SwingResponseSeconds);
+        // 用指数平滑在本段内的速度积分，抬脚和临近触地时连续降低新增修正。
+        float weight = Mathf.Sin(Mathf.PI * (startPhase + endPhase) * 0.5f);
+        weight *= weight;
+        float memoryTime = SwingResponseSeconds * response;
+        Vector3 travel = target * dt + (foot.SwingVelocity - target) * memoryTime;
+        float yaw = targetRate * dt + (foot.SwingYawRate - targetRate) * memoryTime;
+        foot.SwingVelocity = Vector3.Lerp(foot.SwingVelocity, target, response);
+        foot.SwingYawRate = Mathf.Lerp(foot.SwingYawRate, targetRate, response);
 
-    // 扣除偏离原落地朝向的转角；往足印可达范围内转回时仍可立即响应。
-    internal float LandingTurnRoom(Quaternion facing, float side, bool leftSwings)
-    {
-        if (!plannedLanding.Valid || swingLeft != leftSwings)
-            return 180f;
-        Vector3 shoeForward = Vector3.ProjectOnPlane(plannedLanding.Forward, Vector3.up);
-        Vector3 plannedForward = Quaternion.AngleAxis(landingRootFromShoe, Vector3.up) * shoeForward;
-        float deviation = Vector3.SignedAngle(plannedForward, facing * Vector3.forward, Vector3.up);
-        return Mathf.Max(0f, landingYawAllowance - side * deviation);
+        // 转速达到 180 度/秒或横移达到 1 米/秒时，使用完整的转弯修正范围。
+        float corner = Mathf.Clamp01(Mathf.Max(Mathf.Abs(turnRate) / 180f, Mathf.Abs(velocityError.x)));
+        float straightCap = Mathf.Max(0f, settings.StraightFootBias);
+        float cap = Mathf.Lerp(straightCap, Mathf.Max(straightCap, settings.TurnFootBias), corner);
+        // 转弯结束后只限制新增加的偏移，避免缩回已经迈出的脚。
+        foot.SwingOffset = Vector3.ClampMagnitude(foot.SwingOffset + travel * weight, Mathf.Max(cap, foot.SwingOffset.magnitude));
+        foot.SwingYaw = Mathf.Clamp(foot.SwingYaw + yaw * weight, -yawLimit, yawLimit);
+        float carry = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0f, 0.4f, endPhase));
+        foot.Applied = foot.Entry * carry + foot.SwingOffset;
+        foot.AppliedYaw = foot.EntryYaw * carry + foot.SwingYaw;
     }
 
     // 步相跨过触地时继承上一帧摆动修正，等鞋底踩实后再记录实际的支撑参考。
@@ -154,13 +153,11 @@ internal sealed class GroundFootsteps
         left.Handover();
         right.Handover();
         Foot foot = swingLeft ? left : right;
-        foot.Support = plannedLanding;
+        foot.Support = default;
         foot.Observed = false;
-        foot.Landing = plannedLanding.Valid;
         Foot oldSupport = swingLeft ? right : left;
         if ((oldFootUnloads || oldSupport.Roll > 0f) && oldSupport.Support.Valid)
         {
-            oldSupport.Landing = false;
             oldSupport.Replanting = true;
             oldSupport.ReplantPhase = 0f;
         }
@@ -205,26 +202,25 @@ internal sealed class GroundFootsteps
 
     // 依据动作阶段为本帧原动画计算增量，各阶段都不以旧的 IK 输出重新积分。
     internal GroundFootPose Evaluate(bool isLeft, Vector3 center, Vector3 heading, bool moving, float phase,
-        LocomotionAnimationSettings.SupportTiming timing, FootLanding authored, float runWeight, float dt)
+        LocomotionAnimationSettings.SupportTiming timing, float runWeight, float dt)
     {
         Foot foot = isLeft ? left : right;
         bool swing = moving && isLeft == swingLeft;
-        float turning = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(2f, 85f, Mathf.Abs(turn)));
-        float straightCap = Mathf.Max(0f, settings.StraightFootBias);
-        float cap = Mathf.Lerp(straightCap, Mathf.Max(straightCap, settings.TurnFootBias), turning);
         // 小腿每帧释放上次扭转；只有仍承重时新发生的相对转动才会继续扯动它。
         GroundFootPose pose = new GroundFootPose { TiltWeight = 1f, LegYaw = foot.LegYaw * Mathf.Exp(-dt / 0.09f) };
         if (swing)
-            ApplySwing(foot, phase, authored, turning, cap, runWeight, dt, ref pose);
+            ApplySwing(foot, phase, runWeight, ref pose);
         else if (foot.Replanting)
             SettleUnloadedFoot(foot, dt, ref pose);
         else
-            ApplySupport(foot, center, heading, moving, phase, timing, turning, cap, runWeight, ref pose);
-        // 摆动末段保留高度弧线，只将水平位置和鞋尖引向固定落点，直到实际接触接管。
-        if (swing && phase >= FreezePhase)
-            MatchLanding(foot, plannedLanding, center, heading, Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(FreezePhase, 1f, phase)));
-        else if (!swing && foot.Landing)
-            MatchLanding(foot, foot.Support, center, heading, 1f);
+            ApplySupport(foot, center, heading, moving, phase, timing, runWeight, ref pose);
+        if (swing || !foot.Observed)
+        {
+            // 附加横摆最多到角色中线，素材本身的交叉姿势仍然可以呈现。
+            float side = isLeft ? -1f : 1f;
+            float soleSide = side * Vector3.Dot(center - motor.transform.position, motor.transform.right);
+            foot.Applied.x = side * Mathf.Max(side * foot.Applied.x, -Mathf.Max(0f, soleSide));
+        }
         foot.Roll = pose.Roll;
         foot.LegYaw = pose.LegYaw;
         pose.Offset = Vector3.ProjectOnPlane(motor.transform.rotation * foot.Applied, Vector3.up);
@@ -239,20 +235,6 @@ internal sealed class GroundFootsteps
         return 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(limit * 0.75f, limit, Mathf.Abs(angle)));
     }
 
-    // 使用支撑面上的落点校正鞋底；急转使旧鞋尖朝向不可达时，逐渐过渡到当前脚姿。
-    private void MatchLanding(Foot foot, FootContact contact, Vector3 center, Vector3 heading, float weight)
-    {
-        if (!contact.Valid)
-            return;
-        Vector3 offset = Vector3.ProjectOnPlane(contact.Point - center, Vector3.up);
-        Vector3 local = Quaternion.Inverse(motor.transform.rotation) * offset;
-        float yaw = Vector3.SignedAngle(Vector3.ProjectOnPlane(heading, Vector3.up),
-            Vector3.ProjectOnPlane(contact.Forward, Vector3.up), Vector3.up);
-        weight *= PivotGrip(yaw);
-        foot.Applied = Vector3.Lerp(foot.Applied, Vector3.ClampMagnitude(local, settings.StandingReach), weight);
-        foot.AppliedYaw = Mathf.LerpAngle(foot.AppliedYaw, yaw, weight);
-    }
-
     // 从旧支撑脚实际呈现的抬跟和扭转过渡到站稳，随后以新鞋姿重采接触。
     private void SettleUnloadedFoot(Foot foot, float dt, ref GroundFootPose pose)
     {
@@ -264,51 +246,27 @@ internal sealed class GroundFootsteps
         foot.Capture = foot.ReplantPhase >= 1f;
     }
 
-    // 保留动画的摆腿弧线，逐渐加入有限误差，临近落地时保持已形成的偏移。
-    private void ApplySwing(Foot foot, float phase, FootLanding authored, float turning, float cap, float runWeight,
-        float dt, ref GroundFootPose pose)
+    // 在摆动姿势上设置滚脚和贴坡权重，动画求值只读取已推进的水平位姿。
+    private static void ApplySwing(Foot foot, float phase, float runWeight, ref GroundFootPose pose)
     {
-        // 在同一个预计身体坐标系比较误差，已经随角色旋转的动画无需再转一次。
-        if (hasForecast && phase < FreezePhase)
-        {
-            float followYaw = Vector3.SignedAngle(Vector3.forward, supportHeading, Vector3.up);
-            Vector3 naturalMid = authored.MidSupport;
-            float side = swingLeft ? -1f : 1f;
-            float sideMargin = Mathf.Max(0f, settings.StanceHalfWidth * 0.45f - side * naturalMid.x);
-            naturalMid.x += side * turning * sideMargin;
-            Vector3 preferred = supportTravel + Quaternion.AngleAxis(followYaw, Vector3.up) * naturalMid;
-            Vector3 error = Vector3.MoveTowards(preferred - authored.Offset, Vector3.zero, 0.02f);
-            error.y = 0f;
-            // 直走主要修正前后步幅，弯越紧才越允许调整侧向位置。
-            error.x *= turning;
-            Vector3 bias = Vector3.ClampMagnitude(error * Mathf.Lerp(0.18f, 0.45f, turning), cap);
-            float yawError = Mathf.DeltaAngle(authored.Yaw, followYaw);
-            float maxYaw = turning * Mathf.Max(0f, settings.TurnFootYaw);
-            float yaw = Mathf.Clamp(Mathf.MoveTowards(yawError, 0f, 5f) * turning * 0.45f, -maxYaw, maxYaw);
-            float response = 1f - Mathf.Exp(-16f * dt);
-            swingOffset = Vector3.Lerp(swingOffset, bias, response);
-            swingYaw = Mathf.Lerp(swingYaw, yaw, response);
-        }
-        float enter = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0f, FreezePhase, phase));
-        foot.Applied = Vector3.Lerp(foot.Entry, swingOffset, enter);
-        foot.AppliedYaw = Mathf.Lerp(foot.EntryYaw, swingYaw, enter);
         float lift = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0f, 0.4f, phase));
         float approach = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.55f, 1f, phase));
         pose.TiltWeight = lift * (1f - runWeight) + approach;
-        pose.Roll = foot.EntryRoll * (1f - enter);
+        pose.Roll = foot.EntryRoll * lift;
         foot.Capture = false;
     }
 
     // 踩实时仅抵消超出容差的滑动，抬跟或身体扭转时逐步卸去影响。
     private void ApplySupport(Foot foot, Vector3 center, Vector3 heading, bool moving, float phase,
-        LocomotionAnimationSettings.SupportTiming timing, float turning, float cap, float runWeight, ref GroundFootPose pose)
+        LocomotionAnimationSettings.SupportTiming timing, float runWeight, ref GroundFootPose pose)
     {
+        if (foot.Observed && !foot.Support.Valid)
+            foot.Clear();
         pose.Roll = moving ? Mathf.InverseLerp(timing.Heel, timing.Off, phase) : 0f;
-        float carry = moving ? 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(timing.Flat, timing.Off, phase)) : 1f - idleRelease;
+        float release = moving ? Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(timing.Flat, timing.Off, phase)) : idleRelease;
+        float carry = foot.Observed ? 1f - release : 1f;
         foot.Applied = foot.Entry * carry;
         foot.AppliedYaw = foot.EntryYaw * carry;
-        if (!foot.Support.Valid)
-            foot.Observed = false;
         foot.Capture = !foot.Observed && (!moving || (phase >= timing.Flat && phase < timing.Heel));
         if (foot.Observed)
         {
@@ -321,8 +279,8 @@ internal sealed class GroundFootsteps
             float twist = Vector3.SignedAngle(plantFacing, motor.transform.forward, Vector3.up);
             float grip = (1f - pose.Roll) * PivotGrip(twist);
             pose.Roll = 1f - grip;
-            float turnWeight = Mathf.Max(turning, Mathf.InverseLerp(3f, 25f, Mathf.Abs(twist)));
-            float supportReach = Mathf.Lerp(cap, Mathf.Max(cap, settings.StandingReach), turnWeight);
+            float turnWeight = Mathf.InverseLerp(3f, 25f, Mathf.Abs(twist));
+            float supportReach = Mathf.Lerp(settings.StraightFootBias, settings.StandingReach, turnWeight);
             Vector3 correction = Vector3.ClampMagnitude(drift * Mathf.Lerp(0.35f, 1f, turnWeight), supportReach);
             foot.Applied = Vector3.ClampMagnitude(foot.Applied + correction * grip, Mathf.Max(supportReach, foot.Entry.magnitude * carry));
             // 承重时保留踩实的鞋尖方向；抬跟后绕趾根释放，直行仍保留素材本身的滚脚。
@@ -340,11 +298,9 @@ internal sealed class GroundFootsteps
     internal bool LostSupport(bool isLeft, FootContact surface)
     {
         Foot foot = isLeft ? left : right;
-        if ((!foot.Observed && !foot.Landing) || foot.Support.SharesSurface(surface))
+        if (!foot.Observed || foot.Support.SharesSurface(surface))
             return false;
-        foot.Landing = foot.Observed = false;
-        foot.LegYaw = 0f;
-        foot.Support = surface;
+        foot.Clear();
         return true;
     }
 
@@ -355,16 +311,15 @@ internal sealed class GroundFootsteps
         if (!foot.Capture)
             return;
         foot.Capture = false;
-        if (Probe.TryContact(center, heading, out FootContact contact) && Mathf.Abs(center.y - contact.Point.y) < 0.065f)
+        if (Probe.TryContact(center, heading, out FootContact contact) && Mathf.Abs(center.y - contact.Point.y) <= PlantHeightTolerance)
         {
             foot.Support = contact;
             foot.PlantBodyAngle = Vector3.SignedAngle(Vector3.ProjectOnPlane(contact.Forward, Vector3.up),
                 motor.transform.forward, Vector3.up);
             foot.LastSupportTwist = 0f;
-            if (foot.Replanting || foot.Landing)
-                foot.Handover();
+            foot.Handover();
             foot.Observed = true;
-            foot.Landing = foot.Replanting = false;
+            foot.Replanting = false;
         }
     }
 
@@ -373,9 +328,7 @@ internal sealed class GroundFootsteps
     {
         left.Clear();
         right.Clear();
-        Tracking = hasForecast = false;
-        plannedLanding = default;
-        liftFrame = null;
-        turn = idleRelease = 0f;
+        Tracking = false;
+        idleRelease = 0f;
     }
 }

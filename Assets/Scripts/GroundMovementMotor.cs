@@ -13,7 +13,7 @@ public sealed class GroundMovementMotor : MonoBehaviour
     private Rigidbody body;
     private CapsuleCollider capsule;
     private Collider groundCollider;
-    private RaycastHit[] forecastHits = new RaycastHit[8];
+    private RaycastHit[] travelHits = new RaycastHit[8];
     private Vector3 groundNormal;
     private Vector3 groundTangentVelocity;
     private double contactStep = double.NegativeInfinity;
@@ -59,11 +59,11 @@ public sealed class GroundMovementMotor : MonoBehaviour
         return hasGround;
     }
 
-    // 在当前胶囊前方限制落脚预测距离，贴墙制动时不会把下一脚规划到墙后。
-    internal float ForecastTravelFraction(Vector3 displacement)
+    // 检查角色胶囊沿本段行进方向可通过的比例，供摆脚减小受阻方向的速度引导。
+    internal float UnblockedTravelFraction(Vector3 displacement)
     {
         float distance = displacement.magnitude;
-        if (distance < 0.001f)
+        if (distance < 0.00001f)
             return 1f;
         Transform frame = capsule.transform;
         Vector3 scale = frame.lossyScale;
@@ -78,12 +78,12 @@ public sealed class GroundMovementMotor : MonoBehaviour
         var scene = gameObject.scene.GetPhysicsScene();
         int count;
         while ((count = scene.CapsuleCast(center - up * halfLine, center + up * halfLine, radius - skin,
-            direction, forecastHits, distance + skin, Physics.AllLayers, QueryTriggerInteraction.Ignore)) == forecastHits.Length)
-            System.Array.Resize(ref forecastHits, forecastHits.Length * 2);
+            direction, travelHits, distance + skin, Physics.AllLayers, QueryTriggerInteraction.Ignore)) == travelHits.Length)
+            System.Array.Resize(ref travelHits, travelHits.Length * 2);
         float allowed = distance;
         for (int i = 0; i < count; i++)
         {
-            RaycastHit hit = forecastHits[i];
+            RaycastHit hit = travelHits[i];
             if (hit.collider.attachedRigidbody == body || hit.normal.y >= MinWalkableNormalY ||
                 Vector3.Dot(hit.normal, direction) >= -0.01f ||
                 Physics.GetIgnoreLayerCollision(gameObject.layer, hit.collider.gameObject.layer) ||

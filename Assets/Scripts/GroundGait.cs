@@ -19,39 +19,22 @@ internal sealed class GroundGait
     internal float TurnLead { get; private set; } // 转身起力与卸力产生的躯干附加偏航，度。
     internal float ShinTwistLimit => Mathf.Clamp(settings.ShinTwist, 0f, 35f);
     internal float PhaseRate => stepRate;
+    internal const float LateStepPhase = 0.72f; // 本步后段沿用已选步态，新点按安排到换步。
     private long steps;
+    private int lastLandingFrame = -1;
+    internal bool LandedThisFrame => lastLandingFrame == Time.frameCount;
     private bool timed;
     private float stepRate, targetAmplitude;
+    private float animationForwardSpeed; // 当前混合步幅和步频已表现的前进速度，米/秒。
     private float fastTurnRate, slowTurnRate; // 同一实际转速在躯干和全身的两种响应速度，度/秒。
     private float sampledAmplitude = 1f;
     private int blendFrame = -2;
     private Vector3 clipWeights; // 实际走、跑、跑停权重，余量来自待机。
     internal float StrideAmplitude { get; private set; } = 1f;
 
-    // 取得下一只脚在当前动作混合中的自然触地位置。
-    internal FootLanding NextLanding
-    {
-        get
-        {
-            if (blendFrame >= Time.frameCount - 1)
-                return Clips.Landing(SwingLeft, clipWeights, sampledAmplitude);
-            var weights = new Vector3(!Running && !StopClip ? 1f : 0f, Running && !StopClip ? 1f : 0f, StopClip ? 1f : 0f);
-            return Clips.Landing(SwingLeft, weights, StrideAmplitude);
-        }
-    }
-
-    // 预测触地后到承重中段的行程，用于判断自然落点是否已经顺着行进方向。
-    internal float SupportSeconds
-    {
-        get
-        {
-            var timing = Animation.Support(SwingLeft, Running);
-            return Mathf.Min(2f, (timing.Flat + timing.Heel) * 0.5f / Mathf.Max(0.1f, stepRate));
-        }
-    }
     internal float RemainingSeconds => stepRate > 0f ? (1f - Phase) / stepRate : Mathf.Max(0.05f, settings.ShortStepSeconds);
 
-    // 绑定地面观测、脚位规划和左右脚片段标定。
+    // 绑定地面观测、脚步状态和走跑步长标定。
     internal GroundGait(GroundMoveSettings settings, LocomotionAnimationSettings animation,
         GroundMovementMotor motor, FootGroundProbe probe)
     {
@@ -80,32 +63,32 @@ internal sealed class GroundGait
         Feet.Stand();
         steps = Feet.ChooseLeft(direction) ? 1 : 0;
         StrideAmplitude = Mathf.Clamp(settings.TapDistance / Clips.WalkStride, 0.12f, 1f);
-        BeginStep(true, motor.CurrentOrPendingRotation);
+        BeginStep(true);
     }
 
     // 上一步已经落地，从对侧脚开始下一步。
-    internal void Continue(bool shortStep, Quaternion facing)
+    internal void Continue(bool shortStep)
     {
         steps++;
-        BeginStep(shortStep, facing);
+        BeginStep(shortStep);
     }
 
     // 从已落地的姿势迈出需要归位的一侧，步数奇偶始终匹配真实左右脚。
-    internal void Gather(bool left, Quaternion facing)
+    internal void Gather(bool left)
     {
         steps += SwingLeft == left ? 2 : 1;
-        BeginStep(true, facing);
+        BeginStep(true);
     }
 
     // 重置本步时钟，同时保留左右脚在支撑面上的位置。
-    private void BeginStep(bool shortStep, Quaternion facing)
+    private void BeginStep(bool shortStep)
     {
         Moving = true;
         timed = shortStep;
         Phase = 0f;
         StopClip = false;
         StopClipPosition = 0f;
-        Feet.Begin(SwingLeft, facing);
+        Feet.Begin(SwingLeft);
     }
 
     // 用实速选择走跑，低速急转与制动使用有界的剩余摆动时长。
@@ -113,7 +96,7 @@ internal sealed class GroundGait
         bool canUseStopClip)
     {
         float runExit = Mathf.Min(settings.RunExitSpeed, settings.RunEnterSpeed);
-        if (Phase < GroundFootsteps.FreezePhase)
+        if (Phase < LateStepPhase)
             Running = Running ? speed >= runExit : speed > settings.RunEnterSpeed;
         float locomotionWeight = clipWeights.x + clipWeights.y;
         bool sampled = blendFrame >= Time.frameCount - 1 && locomotionWeight > 0.01f;
@@ -124,13 +107,13 @@ internal sealed class GroundGait
         float minDistance = Mathf.Min(settings.StartStepLength, settings.TapDistance);
         targetAmplitude = finiteStep ? Mathf.Clamp(Mathf.Max(minDistance, speed / shortRate) / stride, 0.12f, 1f) : 1f;
         // 短步通过混合待机姿势同时缩小真实步幅；普通直走完全恢复后只按素材步长推进。
-        if (Phase >= GroundFootsteps.FreezePhase)
+        if (Phase >= LateStepPhase)
             targetAmplitude = StrideAmplitude;
         float effectiveStride = stride * Mathf.Max(0.12f, sampled ? sampledAmplitude : StrideAmplitude);
         float ordinaryRate = Mathf.Min(speed / effectiveStride, Mathf.Max(shortRate, speed / stride));
         stepRate = finiteStep ? Mathf.Max(ordinaryRate, shortRate) : ordinaryRate;
-        // 收步早段重新输入时立即释放跑停片段，末段则保持已承诺的落点。
-        if (!braking && Phase < GroundFootsteps.FreezePhase)
+        // 收步早段重新输入可释放跑停片段，末段沿用当前动作。
+        if (!braking && Phase < LateStepPhase)
             StopClip = false;
         if (canUseStopClip && braking && !SwingLeft && Phase < 0.18f && brakeDistance >= 0.10f && brakeDistance <= 0.48f
             && Feet.FacesStopDirection(motor.CurrentOrPendingRotation))
@@ -140,6 +123,23 @@ internal sealed class GroundGait
             stepRate = 30f / 14f; // 源片段从第 6 帧开始，到第 20 帧右脚踩实。
             targetAmplitude = 1f;
         }
+        // 定时起步、跑停和归脚有独立的落地时限；纯粹为了落脚推进的相位不产生后摆。
+        animationForwardSpeed = stepRate * effectiveStride;
+        if (finiteStep || StopClip)
+            animationForwardSpeed = Mathf.Min(speed, animationForwardSpeed);
+    }
+
+    // 在坡面上的身体前、右轴比较运动与动画，只将可通行方向的差额交给摆脚。
+    internal void GuideSwing(Vector3 velocity, Quaternion facing, Vector3 normal, float turned,
+        float startPhase, float endPhase, float dt)
+    {
+        Vector3 forward = Vector3.ProjectOnPlane(facing * Vector3.forward, normal).normalized;
+        Vector3 right = Vector3.Cross(normal, forward);
+        Vector3 velocityError = new Vector3(Vector3.Dot(velocity, right), 0f,
+            Vector3.Dot(velocity, forward) - animationForwardSpeed);
+        if (velocityError.sqrMagnitude > 0.000001f)
+            velocityError *= motor.UnblockedTravelFraction(velocity * Mathf.Max(dt, Time.fixedDeltaTime));
+        Feet.AdvanceSwing(velocityError, turned / dt, startPhase, endPhase, dt);
     }
 
     // 精确消费到本步边界，余下的帧时间可供下一步继续推进。
@@ -158,6 +158,7 @@ internal sealed class GroundGait
             return false;
         Phase = 1f;
         Moving = false;
+        lastLandingFrame = Time.frameCount;
         Feet.Land(SupportTiming(!SwingLeft).Heel < 1f);
         return true;
     }
@@ -212,13 +213,14 @@ internal sealed class GroundGait
     internal GroundFootPose EvaluateFoot(bool left, Vector3 center, Vector3 heading, float dt)
     {
         return Feet.Evaluate(left, center, heading, Moving, Phase, SupportTiming(left),
-            Clips.Landing(left, clipWeights, sampledAmplitude), clipWeights.y, dt);
+            clipWeights.y, dt);
     }
 
     // 中断或离地后清除步态和接触，禁止后续行为沿用过期脚位。
     internal void Clear()
     {
         Moving = Running = StopClip = false;
+        lastLandingFrame = -1;
         fastTurnRate = slowTurnRate = TurnLead = BodyShift = Phase = 0f;
         StrideAmplitude = 1f;
         blendFrame = -2;
@@ -226,7 +228,7 @@ internal sealed class GroundGait
         Feet.Clear();
     }
 
-    // 从新支撑脚初触到踩实之间恢复可用推力，实控与预测各自传入支撑侧。
+    // 从新支撑脚初触到踩实之间逐渐恢复可用推力。
     internal float LoadWeight(bool swingLeft, float phase)
     {
         float flat = Animation.Support(!swingLeft, Running).Flat;

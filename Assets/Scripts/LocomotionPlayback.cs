@@ -19,7 +19,7 @@ internal sealed class LocomotionPlayback : AnimationPresentation
     // 从当前承重脚相位起播或衔接，走跑交叉淡入的两个实例保持同相位。
     internal override void Update(AnimationPlaybackLayer layer, float deltaTime)
     {
-        if (!gait.Feet.Ready && !gait.Moving)
+        if (!gait.Feet.Tracking)
             return;
         double walkTime = settings.Walk.PositionAtStep(gait.Position);
         double runTime = settings.Run.PositionAtStep(gait.Position);

@@ -475,6 +475,11 @@ PrefabInstance:
       propertyPath: m_Name
       value: Map
       objectReference: {fileID: 0}
+    - target: {fileID: 8508961708595328203, guid: dce00fb80630c854dad28bd0c7ee4a1b,
+        type: 3}
+      propertyPath: m_IsActive
+      value: 0
+      objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
     m_AddedGameObjects: []
@@ -539,8 +544,23 @@ PrefabInstance:
     m_Modifications:
     - target: {fileID: 2642712508151997018, guid: e809bdc87b95dd646ab2cbd8e120e717,
         type: 3}
+      propertyPath: groundMoveSettings.TurnPerStep
+      value: 37.9
+      objectReference: {fileID: 0}
+    - target: {fileID: 2642712508151997018, guid: e809bdc87b95dd646ab2cbd8e120e717,
+        type: 3}
       propertyPath: groundMoveSettings.ShortStepSeconds
-      value: 0.2
+      value: 0.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 2642712508151997018, guid: e809bdc87b95dd646ab2cbd8e120e717,
+        type: 3}
+      propertyPath: groundMoveSettings.TurnAcceleration
+      value: 3000
+      objectReference: {fileID: 0}
+    - target: {fileID: 2642712508151997018, guid: e809bdc87b95dd646ab2cbd8e120e717,
+        type: 3}
+      propertyPath: groundMoveSettings.TurnDegreesPerSecond
+      value: 1500
       objectReference: {fileID: 0}
     - target: {fileID: 5038882591644011985, guid: e809bdc87b95dd646ab2cbd8e120e717,
         type: 3}
@@ -703,8 +723,8 @@ Transform:
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
   m_LocalPosition: {x: 0, y: 0, z: 0}
-  m_LocalScale: {x: 1, y: 1, z: 1}
-  m_ConstrainProportionsScale: 0
+  m_LocalScale: {x: 10, y: 10, z: 10}
+  m_ConstrainProportionsScale: 1
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}

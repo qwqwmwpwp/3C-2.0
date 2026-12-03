@@ -512,6 +512,7 @@ MonoBehaviour:
     StandingReach: 0.38
     PivotAngle: 45
     TurnDegreesPerSecond: 1800
+    MaxBodyLeadAngle: 30
     TurnPerStep: 50
     TurnAcceleration: 18000
     ShinTwist: 12
