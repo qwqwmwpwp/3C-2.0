@@ -13,6 +13,7 @@ public sealed class GroundMovementMotor : MonoBehaviour
     private Rigidbody body;
     private CapsuleCollider capsule;
     private Collider groundCollider;
+    private RaycastHit[] forecastHits = new RaycastHit[8];
     private Vector3 groundNormal;
     private Vector3 groundTangentVelocity;
     private double contactStep = double.NegativeInfinity;
@@ -21,7 +22,10 @@ public sealed class GroundMovementMotor : MonoBehaviour
     private Vector3? pendingVelocityChange; // 有值表示行为已提交过本次控制，即使增量恰好为零。
     private Quaternion? pendingRotation;
 
+    internal Transform SupportFrame => groundCollider != null ? groundCollider.transform : null;
+    internal Vector3 PhysicalPosition => body.position;
     public Vector3 PendingVelocityChange => pendingVelocityChange.GetValueOrDefault();
+    internal bool HasPendingGroundRotation => pendingRotation.HasValue;
     public Quaternion CurrentOrPendingRotation => pendingRotation ?? body.rotation;
     public bool HasAppliedGroundMotion { get; private set; }
     public float MinWalkableNormalY => Mathf.Cos(maxWalkableSlope * Mathf.Deg2Rad); // 移动接触与脚下探测共用的地面法线下限。
@@ -55,6 +59,41 @@ public sealed class GroundMovementMotor : MonoBehaviour
         return hasGround;
     }
 
+    // 在当前胶囊前方限制落脚预测距离，贴墙制动时不会把下一脚规划到墙后。
+    internal float ForecastTravelFraction(Vector3 displacement)
+    {
+        float distance = displacement.magnitude;
+        if (distance < 0.001f)
+            return 1f;
+        Transform frame = capsule.transform;
+        Vector3 scale = frame.lossyScale;
+        scale = new Vector3(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z));
+        int axis = capsule.direction;
+        Vector3 up = axis == 0 ? frame.right : axis == 1 ? frame.up : frame.forward;
+        float radius = capsule.radius * Mathf.Max(scale[(axis + 1) % 3], scale[(axis + 2) % 3]);
+        float halfLine = Mathf.Max(0f, capsule.height * scale[axis] * 0.5f - radius);
+        Vector3 center = frame.TransformPoint(capsule.center);
+        Vector3 direction = displacement / distance;
+        float skin = Mathf.Min(0.01f, radius * 0.1f);
+        var scene = gameObject.scene.GetPhysicsScene();
+        int count;
+        while ((count = scene.CapsuleCast(center - up * halfLine, center + up * halfLine, radius - skin,
+            direction, forecastHits, distance + skin, Physics.AllLayers, QueryTriggerInteraction.Ignore)) == forecastHits.Length)
+            System.Array.Resize(ref forecastHits, forecastHits.Length * 2);
+        float allowed = distance;
+        for (int i = 0; i < count; i++)
+        {
+            RaycastHit hit = forecastHits[i];
+            if (hit.collider.attachedRigidbody == body || hit.normal.y >= MinWalkableNormalY ||
+                Vector3.Dot(hit.normal, direction) >= -0.01f ||
+                Physics.GetIgnoreLayerCollision(gameObject.layer, hit.collider.gameObject.layer) ||
+                Physics.GetIgnoreCollision(capsule, hit.collider))
+                continue;
+            allowed = Mathf.Min(allowed, Mathf.Max(0f, hit.distance - skin));
+        }
+        return allowed / distance;
+    }
+
     // 累加行为本帧产生的世界空间速度变化，单位为米/秒。
     public void AddGroundVelocityChange(Vector3 deltaVelocity)
     {
@@ -66,6 +105,9 @@ public sealed class GroundMovementMotor : MonoBehaviour
     {
         pendingRotation = rotation;
     }
+
+    // 切入制动时撤回上一段驱动，保留当前步已经转过的姿态。
+    internal void ClearPendingGroundVelocity() => pendingVelocityChange = null;
 
     // 丢弃尚未施加的地面速度变化与旋转，保留已经取得的刚体速度。
     public void ClearPendingGroundMotion()

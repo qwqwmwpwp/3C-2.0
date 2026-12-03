@@ -1,111 +1,72 @@
 using System;
-using UnityEngine;
 
-// 为当前移动周期请求走跑片段，按物理落脚时机分别调整仍在混合的播放实例。
-internal sealed class LocomotionPlayback
+// 将同一单步相位映射给所有仍参与混合的片段，包括实速为零后的最后落脚。
+internal sealed class LocomotionPlayback : AnimationPresentation
 {
-    // 跟踪一种步态的播放实例及其与物理落脚序号的对应关系。
-    private sealed class Track
-    {
-        private readonly string name;
-        private AnimationSystem.Playback playback;
-        private double cycleOffset;
-
-        // 指定该步态在通用播放表中的名字。
-        internal Track(string name)
-        {
-            this.name = name;
-        }
-
-        // 首次进入时从对应脚位起播，反向混合时沿用已有实例及其累计时间。
-        internal bool Select(AnimationSystem animation, LocomotionAnimationSettings.ClipCycle timing,
-            double step, bool newGroundCycle)
-        {
-            double expected = timing.PositionAtStep(step);
-            float phase = (float)(expected - Math.Floor(expected));
-            var options = new AnimationSystem.PlayOptions(phase, rangeEnd: timing.CycleEnd, restart: newGroundCycle);
-            if (!animation.TryPlay(name, options, out AnimationSystem.Playback instance))
-                return false;
-
-            if (instance != playback && instance.TryGetTime(out AnimationSystem.PlaybackTime time))
-                cycleOffset = Math.Round(expected - (time.CompletedLoops + time.Phase));
-            playback = instance;
-            return true;
-        }
-
-        // 依据同一次落脚的剩余片段时间和物理时间调速，近落脚时使用当前步频。
-        internal void SetCadence(LocomotionAnimationSettings.ClipCycle timing, double step,
-            float stepsPerSecond, float deltaTime)
-        {
-            if (playback == null)
-                return;
-            if (!playback.TryGetTime(out AnimationSystem.PlaybackTime time))
-            {
-                playback = null;
-                return;
-            }
-            if (stepsPerSecond <= 0f)
-            {
-                playback.TrySetSpeed(0f);
-                return;
-            }
-
-            double stepStart = Math.Floor(step);
-            double nextFoot = timing.PositionAtStep(stepStart + 1d);
-            double span = nextFoot - timing.PositionAtStep(stepStart);
-            double baseRate = span * time.DurationSeconds * stepsPerSecond;
-            double remainingSeconds = (stepStart + 1d - step) / stepsPerSecond;
-            double rate = baseRate;
-            if (remainingSeconds > Math.Max(deltaTime, 0.03d))
-            {
-                // 使用累计循环序号，已经稍早触地的片段只需减速，不会追赶下一圈的同名落脚。
-                double played = time.CompletedLoops + time.Phase + cycleOffset;
-                double secondsToContact = (nextFoot - played) * time.DurationSeconds;
-                rate = Math.Max(0d, Math.Min(2d * baseRate, secondsToContact / remainingSeconds));
-            }
-            playback.TrySetSpeed((float)rate);
-        }
-
-        // 释放移动侧的调速权，失去支撑时另外定住正在显示的地面姿势。
-        internal void Release(bool holdPose)
-        {
-            if (holdPose)
-                playback?.TrySetSpeed(0f);
-            playback = null;
-        }
-    }
-
-    private readonly AnimationSystem animation;
+    private readonly GroundGait gait;
     private readonly LocomotionAnimationSettings settings;
-    private readonly Track walk = new Track("Walk");
-    private readonly Track run = new Track("Run");
-    private Track selected;
+    private AnimationSystem.Playback walk, run, stop;
+    private string selected;
+    private float stopPhase;
 
-    // 将移动表现绑定到本角色的通用播放入口和素材标定。
-    internal LocomotionPlayback(AnimationSystem animation, LocomotionAnimationSettings settings)
+    // 绑定控制实际移动的步态及本角色片段的触地标定。
+    internal LocomotionPlayback(MoveBehavior movement, LocomotionAnimationSettings settings)
     {
-        this.animation = animation ?? throw new ArgumentNullException(nameof(animation));
+        gait = movement.Gait;
         this.settings = settings ?? new LocomotionAnimationSettings();
     }
 
-    // 达到起步实速时接管播放，之后按物理步频更新淡入与淡出两段直到交接。
-    internal void Update(bool running, bool canStart, double startStep, float stepsPerSecond, float deltaTime)
+    // 从当前承重脚相位起播或衔接，走跑交叉淡入的两个实例保持同相位。
+    internal override void Update(AnimationPlaybackLayer layer, float deltaTime)
     {
-        if (selected == null && !canStart)
+        if (!gait.Feet.Ready && !gait.Moving)
             return;
-
-        Track next = running ? run : walk;
-        if (selected != next && next.Select(animation, running ? settings.Run : settings.Walk, startStep, selected == null))
-            selected = next;
-        walk.SetCadence(settings.Walk, startStep, stepsPerSecond, deltaTime);
-        run.SetCadence(settings.Run, startStep, stepsPerSecond, deltaTime);
+        double walkTime = settings.Walk.PositionAtStep(gait.Position);
+        double runTime = settings.Run.PositionAtStep(gait.Position);
+        string next = gait.StopClip ? "Run To Stop" : gait.Running ? "Run" : "Walk";
+        if (next != selected)
+        {
+            if (next == "Run To Stop")
+            {
+                if (layer.TryPlayImmediate(next, new AnimationSystem.PlayOptions(gait.StopClipPosition, restart: true), out stop))
+                    selected = next;
+                else
+                    next = "Walk";
+            }
+            if (next == "Walk" && SelectCycle(layer, next, walkTime, settings.Walk, out walk))
+                selected = next;
+            if (next == "Run" && SelectCycle(layer, next, runTime, settings.Run, out run))
+                selected = next;
+        }
+        walk?.SamplePosition(walkTime);
+        run?.SamplePosition(runTime);
+        if (gait.StopClip)
+            stopPhase = gait.StopClipPosition;
+        stop?.SamplePosition(stopPhase);
     }
 
-    // 结束本轮走跑的时间反馈，使退出后的移动行为不再操作旧片段。
-    internal void Reset(bool holdPose = false)
+    // 姿势缩幅与标定参考使用同一组当帧混合权重。
+    internal override void AfterBlend(AnimationPlaybackLayer layer)
     {
-        walk.Release(holdPose);
-        run.Release(holdPose);
+        float amplitude = layer.SetStrideAmplitude(walk, run, gait.StrideAmplitude);
+        gait.SetClipWeights(layer.WeightOf(walk), layer.WeightOf(run), layer.WeightOf(stop), amplitude);
+    }
+
+    // 从有效循环内的同名落脚起始，允许反向过渡时复用淡出的实例。
+    private static bool SelectCycle(AnimationPlaybackLayer layer, string name, double time,
+        LocomotionAnimationSettings.ClipCycle cycle, out AnimationSystem.Playback playback)
+    {
+        var options = new AnimationSystem.PlayOptions((float)(time - Math.Floor(time)), rangeEnd: cycle.CycleEnd);
+        return layer.TryPlayImmediate(name, options, out playback);
+    }
+
+    // 松开播放句柄，让基础层从已站稳的姿势淡入待机。
+    internal override void Exit()
+    {
+        walk?.ReleaseSample();
+        run?.ReleaseSample();
+        stop?.ReleaseSample();
         selected = null;
+        walk = run = stop = null;
     }
 }

@@ -5,7 +5,7 @@ using UnityEngine.Animations;
 using UnityEngine.Animations.Rigging;
 using UnityEngine.Playables;
 
-// 在同一张播放图中管理角色的基础层混合与脚部高度修正。
+// 行为更新后驱动各层表现，将全身姿势合成后交给脚部贴地修正。
 public sealed class AnimationSystem
 {
     // 把调用方使用的名字绑定到角色的动画片段。
@@ -57,16 +57,37 @@ public sealed class AnimationSystem
         }
     }
 
+    // 保存最近一次姿势求值后该层目标片段的时间和两级权重。
+    public readonly struct PlaybackState
+    {
+        public readonly string ClipName;
+        public readonly long CompletedLoops;
+        public readonly double Phase;
+        public readonly float ClipWeight; // 目标片段在本层混合器中的权重。
+        public readonly float LayerWeight; // 本层在全身姿势中的覆盖权重。
+
+        // 把采样时刻的播放数据复制为行为可保留的只读值。
+        internal PlaybackState(string clipName, PlaybackTime time, float clipWeight, float layerWeight)
+        {
+            ClipName = clipName;
+            CompletedLoops = time.CompletedLoops;
+            Phase = time.Phase;
+            ClipWeight = clipWeight;
+            LayerWeight = layerWeight;
+        }
+    }
+
     // 代表一次独立的播放，淡出结束时失效，即使同名片段再次播放也不会复用旧句柄。
     public sealed class Playback
     {
-        private AnimationClipPlayable node;
+        private AnimationClipPlayable node, restPose;
+        private AnimationMixerPlayable strideMixer;
         private readonly bool looping;
         private readonly double rangeStartSeconds;
         private readonly double durationSeconds;
         private long completedLoops;
         private float speed = 1f;
-        private bool heldForWrap;
+        private bool heldForWrap, releasedSample;
 
         internal readonly string Name;
         internal readonly PlayOptions Options;
@@ -113,6 +134,57 @@ public sealed class AnimationSystem
             return true;
         }
 
+        // 由地面步态指定本帧采样点，片段在图求值时保持该相位，避免时间重复推进。
+        internal void SamplePosition(double position)
+        {
+            if (!node.IsValid())
+                return;
+            releasedSample = false;
+            completedLoops = looping ? (long)Math.Floor(position) : 0;
+            double phase = looping ? position - completedLoops : Math.Max(0d, Math.Min(1d, position));
+            node.SetTime(rangeStartSeconds + phase * durationSeconds);
+            TrySetSpeed(0f);
+        }
+
+        // 把短步的走跑姿势与同角色的站姿混合，缩小整条腿的动作幅度并保留原步相。
+        internal void SetStrideAmplitude(PlayableGraph graph, AnimationMixerPlayable parent, AnimationClip idle, float amount)
+        {
+            if (!node.IsValid() || (!strideMixer.IsValid() && amount >= 1f))
+                return;
+            if (!strideMixer.IsValid())
+            {
+                float weight = parent.GetInputWeight(Port);
+                parent.DisconnectInput(Port);
+                strideMixer = AnimationMixerPlayable.Create(graph, 2);
+                restPose = AnimationClipPlayable.Create(graph, idle);
+                restPose.SetTime(0d);
+                restPose.SetSpeed(0d);
+                strideMixer.ConnectInput(0, restPose, 0, 0f);
+                strideMixer.ConnectInput(1, node, 0, 1f);
+                parent.ConnectInput(Port, strideMixer, 0, weight);
+            }
+            strideMixer.SetInputWeight(0, 1f - amount);
+            strideMixer.SetInputWeight(1, amount);
+        }
+
+        // 原表现退出后保持最后的落脚姿势，待下一次选中此实例时恢复普通片段时钟。
+        internal void ReleaseSample() => releasedSample = true;
+
+        // 只有从外部步相采样交还的实例需要恢复播放，保留其他调用者设置的倍率。
+        internal void ResumeReleasedSample()
+        {
+            if (releasedSample)
+            {
+                TrySetSpeed(1f);
+                if (strideMixer.IsValid())
+                {
+                    strideMixer.SetInputWeight(0, 0f);
+                    strideMixer.SetInputWeight(1, 1f);
+                }
+                releasedSample = false;
+            }
+        }
+
         // 相同名字和有效区间可以共享当前实例，显式重起时由调用方申请新实例。
         internal bool Matches(string name, PlayOptions options)
         {
@@ -154,6 +226,11 @@ public sealed class AnimationSystem
         internal void Release(PlayableGraph graph, AnimationMixerPlayable mixer)
         {
             mixer.DisconnectInput(Port);
+            if (strideMixer.IsValid())
+            {
+                graph.DestroyPlayable(strideMixer);
+                graph.DestroyPlayable(restPose);
+            }
             graph.DestroyPlayable(node);
             node = default;
         }
@@ -161,22 +238,29 @@ public sealed class AnimationSystem
 
     private readonly Animator animator;
     private readonly Dictionary<string, AnimationClip> clips = new Dictionary<string, AnimationClip>(StringComparer.Ordinal);
-    private readonly List<Playback> active = new List<Playback>();
+    private readonly Dictionary<BehaviorBase, AnimationPresentation> presentations =
+        new Dictionary<BehaviorBase, AnimationPresentation>();
+    private readonly List<BehaviorAnimationRequests> pendingRequests = new List<BehaviorAnimationRequests>();
+    private readonly AvatarMask upperBodyMask;
+    private readonly float upperBodyFadeSeconds;
     private PlayableGraph graph;
-    private AnimationMixerPlayable mixer;
+    private AnimationPlaybackLayer baseLayer;
+    private AnimationPlaybackLayer upperLayer;
+    private AnimationLayerMixerPlayable bodyMixer;
     private AnimationPlayableOutput output;
     private FootRigPoseOutput footPoseOutput;
-    private Playback target;
     private RuntimeAnimatorController displacedController;
-    private float fadeElapsed;
-    private float fadeDuration;
     private FootHeightRigDriver feet;
     private RigBuilder rigBuilder;
 
-    // 注册角色播放表；尚未迁移播放表的角色可从原控制器取得同名片段。
-    public AnimationSystem(Animator animator, ClipBinding[] bindings = null)
+    internal bool CanAcceptRequest { get; private set; }
+
+    // 注册角色播放表和上半身覆盖设置，旧角色可从原控制器取得同名片段。
+    internal AnimationSystem(Animator animator, ClipBinding[] bindings, AvatarMask upperBodyMask, float upperBodyFadeSeconds)
     {
         this.animator = animator != null ? animator : throw new ArgumentNullException(nameof(animator));
+        this.upperBodyMask = upperBodyMask;
+        this.upperBodyFadeSeconds = Mathf.Max(0f, upperBodyFadeSeconds);
         if (bindings != null && bindings.Length > 0)
         {
             foreach (ClipBinding binding in bindings)
@@ -195,7 +279,59 @@ public sealed class AnimationSystem
         }
     }
 
-    // 建立角色的手动播放图，并将可选的脚部约束接在基础动画输出之后。
+    // 绑定行为的播放来源，外部请求入口按该行为的槽位查询状态。
+    internal void Bind(BehaviorBase behavior, AnimationPresentation presentation)
+    {
+        if (behavior == null)
+            throw new ArgumentNullException(nameof(behavior));
+        if (behavior.Parts == BehaviorParts.UpperBody && upperBodyMask == null)
+            throw new InvalidOperationException("绑定上半身动画表现前，请先为角色指定上半身遮罩。");
+        if (presentations.ContainsKey(behavior))
+            throw new ArgumentException("行为已经绑定了动画表现。", nameof(behavior));
+        if (presentation is BehaviorAnimationRequests requests)
+            requests.Attach(this, behavior.Parts);
+        presentations.Add(behavior, presentation ?? throw new ArgumentNullException(nameof(presentation)));
+    }
+
+    // 提交和执行共用相同的片段、起播区间与过渡参数校验。
+    internal bool TryResolveClip(string name, PlayOptions options, out AnimationClip clip)
+    {
+        clip = null;
+        return options.IsValid && !string.IsNullOrWhiteSpace(name) && clips.TryGetValue(name, out clip)
+            && clip && clip.length > 0f;
+    }
+
+    // 只登记本帧提交过目标的行为，包括本帧交接后已失去槽位的来源。
+    internal void TrackPending(BehaviorAnimationRequests requests)
+    {
+        pendingRequests.Add(requests);
+    }
+
+    // 按行为部位读取已发布的快照，全身行为与下半身行为读取基础层。
+    internal bool TryGetPlaybackState(BehaviorParts parts, out PlaybackState state)
+    {
+        AnimationPlaybackLayer layer = parts == BehaviorParts.UpperBody ? upperLayer : baseLayer;
+        state = layer != null ? layer.LastSample : default;
+        return state.ClipName != null;
+    }
+
+    // 释放本帧所有请求，避免未获槽位的目标在以后重新进入时被执行。
+    private void ClearPendingRequests()
+    {
+        foreach (BehaviorAnimationRequests requests in pendingRequests)
+            requests.ClearPending();
+        pendingRequests.Clear();
+    }
+
+    // 开放本轮行为交接和更新的提交窗口，上一轮若中断也不会遗留待播目标。
+    internal void BeginBehaviorUpdate()
+    {
+        if (CanAcceptRequest)
+            ClearPendingRequests();
+        CanAcceptRequest = graph.IsValid();
+    }
+
+    // 建立独立的基础和覆盖层，将同一个分层输出用于正常采样和脚部约束。
     internal void Enable(FootHeightRigDriver footRig)
     {
         if (graph.IsValid())
@@ -206,96 +342,79 @@ public sealed class AnimationSystem
             animator.runtimeAnimatorController = null;
         graph = PlayableGraph.Create(animator.name + " Animation");
         graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
-        mixer = AnimationMixerPlayable.Create(graph, 0);
+        baseLayer = new AnimationPlaybackLayer(graph, this);
+        upperLayer = new AnimationPlaybackLayer(graph, this);
+        bodyMixer = AnimationLayerMixerPlayable.Create(graph, 2);
+        bodyMixer.ConnectInput(0, baseLayer.Mixer, 0, 1f);
+        bodyMixer.ConnectInput(1, upperLayer.Mixer, 0, 0f);
+        if (upperBodyMask != null)
+            bodyMixer.SetLayerMaskFromAvatarMask(1, upperBodyMask);
         output = AnimationPlayableOutput.Create(graph, "Character", animator);
-        output.SetSourcePlayable(mixer);
+        output.SetSourcePlayable(bodyMixer);
         if (footRig != null)
         {
-            rigBuilder = footRig.BindToGraph(graph, mixer, out footPoseOutput);
+            rigBuilder = footRig.BindToGraph(graph, bodyMixer, out footPoseOutput);
             if (rigBuilder != null)
                 feet = footRig;
         }
         graph.Play();
     }
 
-    // 以整段片段和默认倍率按名播放；对当前目标的重复请求保留进度。
-    public bool TryPlay(string name)
+    // 消费本帧实际占用者的目标，完成姿势求值后才发布可读状态。
+    internal void Tick(BehaviorSlots current, float deltaTime)
     {
-        return TryPlay(name, new PlayOptions(0f), out _);
-    }
-
-    // 按名播放并返回实例句柄；相同名字和区间的淡出实例可从当前权重反向切回。
-    public bool TryPlay(string name, PlayOptions options, out Playback playback)
-    {
-        playback = null;
-        if (!graph.IsValid() || !animator || !animator.isActiveAndEnabled || !options.IsValid
-            || string.IsNullOrWhiteSpace(name) || !clips.TryGetValue(name, out AnimationClip clip)
-            || !clip || clip.length <= 0f)
-            return false;
-
-        if (!options.Restart)
-        {
-            if (target != null && target.Matches(name, options))
-            {
-                playback = target;
-                return true;
-            }
-            for (int i = active.Count - 1; i >= 0; i--)
-                if (active[i].Matches(name, options))
-                {
-                    playback = active[i];
-                    break;
-                }
-        }
-
-        if (playback == null)
-        {
-            int port = 0;
-            while (port < mixer.GetInputCount() && mixer.GetInput(port).IsValid())
-                port++;
-            if (port == mixer.GetInputCount())
-                mixer.SetInputCount(port + 1);
-            playback = new Playback(graph, mixer, port, name, clip, options);
-            active.Add(playback);
-        }
-
-        // 中途打断混合时保留每个输入的当前贡献，第三个动作也可连续接管。
-        foreach (Playback instance in active)
-            instance.FadeStartWeight = mixer.GetInputWeight(instance.Port);
-        target = playback;
-        fadeElapsed = 0f;
-        fadeDuration = active.Count == 1 ? 0f : options.FadeSeconds;
-        if (fadeDuration == 0f)
-            ApplyBlend(1f);
-        return true;
-    }
-
-    // 每帧推进一次混合和片段时钟，再按脚下地形决定是否修正同一时刻的姿势。
-    internal void Tick(float deltaTime)
-    {
-        if (!graph.IsValid() || target == null || !animator.isActiveAndEnabled)
+        CanAcceptRequest = false;
+        if (!graph.IsValid())
             return;
 
-        if (active.Count > 1)
+        try
         {
-            fadeElapsed += deltaTime;
-            ApplyBlend(Mathf.Clamp01(fadeElapsed / fadeDuration));
+            // 全身行为只在基础层执行一次，上半身原有的覆盖随交接淡出。
+            baseLayer.UpdateBehavior(current.Lower, presentations, deltaTime);
+            upperLayer.UpdateBehavior(current.Upper == current.Lower ? null : current.Upper, presentations, deltaTime);
+            if (!animator.isActiveAndEnabled)
+                return;
+            UpdateUpperWeight(deltaTime);
+            if (!baseLayer.HasClips && !upperLayer.HasClips)
+                return;
+
+            baseLayer.PrepareSample(deltaTime);
+            upperLayer.PrepareSample(deltaTime);
+            EvaluatePose(deltaTime);
+            baseLayer.FinishSample(bodyMixer.GetInputWeight(0));
+            upperLayer.FinishSample(bodyMixer.GetInputWeight(1));
         }
-        foreach (Playback instance in active)
-            instance.PrepareSample(deltaTime);
-        EvaluatePose(deltaTime);
-        foreach (Playback instance in active)
-            instance.FinishSample();
+        finally
+        {
+            ClearPendingRequests();
+        }
     }
 
-    // 先输出原动画供脚掌探地，有高差时才在相同播放时间重新求值整张图。
+    // 从当前覆盖权重向新目标过渡，完全让出上半身后回收旧片段。
+    private void UpdateUpperWeight(float deltaTime)
+    {
+        float targetWeight = upperLayer.HasCurrentTarget ? 1f : 0f;
+        float weight = bodyMixer.GetInputWeight(1);
+        if (weight != targetWeight)
+        {
+            weight = upperBodyFadeSeconds > 0f
+                ? Mathf.MoveTowards(weight, targetWeight, deltaTime / upperBodyFadeSeconds) : targetWeight;
+            bodyMixer.SetInputWeight(1, weight);
+        }
+        if (targetWeight == 0f && weight == 0f && upperLayer.HasClips)
+            upperLayer.ClearClips();
+    }
+
+    // 先输出合成姿势供脚掌探地，任一脚需要调整位置或旋转时在同一播放时间求值 Rig。
     private void EvaluatePose(float deltaTime)
     {
-        // 先让唯一的骨架输出直接采样混合器，读取的脚姿不含上帧约束。
-        output.SetSourcePlayable(mixer);
+        // 两次求值都从同一个分层姿势出发，探地读取的脚姿不含上帧约束。
+        if (feet != null && feet.isActiveAndEnabled)
+            feet.CalibrateClips(graph, output, bodyMixer, animator, clips);
+        output.SetSourcePlayable(bodyMixer);
         graph.Evaluate(deltaTime);
 
-        if (feet != null && feet.isActiveAndEnabled && feet.UpdateTargets())
+        if (feet != null && feet.isActiveAndEnabled && feet.UpdateTargets(1f - bodyMixer.GetInputWeight(1)))
         {
             rigBuilder.SyncLayers();
             output.SetSourcePlayable(footPoseOutput.Node);
@@ -304,32 +423,18 @@ public sealed class AnimationSystem
         }
     }
 
-    // 从本次混合的起始权重过渡到目标，回收已完全淡出的节点和端口。
-    private void ApplyBlend(float progress)
-    {
-        for (int i = active.Count - 1; i >= 0; i--)
-        {
-            Playback instance = active[i];
-            if (instance != target && (progress >= 1f || instance.FadeStartWeight == 0f))
-            {
-                instance.Release(graph, mixer);
-                active.RemoveAt(i);
-            }
-            else
-                mixer.SetInputWeight(instance.Port, Mathf.Lerp(instance.FadeStartWeight, instance == target ? 1f : 0f, progress));
-        }
-    }
-
-    // 停用时先销毁播放图，再释放约束作业并恢复原控制器。
+    // 清空请求和层快照，销毁播放图并恢复原控制器。
     internal void Disable()
     {
+        CanAcceptRequest = false;
+        ClearPendingRequests();
         if (!graph.IsValid())
             return;
 
-        foreach (Playback instance in active)
-            instance.Release(graph, mixer);
-        active.Clear();
-        target = null;
+        baseLayer.Disable();
+        upperLayer.Disable();
+        baseLayer = null;
+        upperLayer = null;
         graph.Destroy();
         graph = default;
         footPoseOutput?.Dispose();

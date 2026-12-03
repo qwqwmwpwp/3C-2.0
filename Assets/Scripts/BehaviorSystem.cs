@@ -9,6 +9,12 @@ public class BehaviorSystem
     private BehaviorSlots next;
     private bool isActive;
 
+    // 提供已完成本帧交接的槽位副本，供动画阶段读取实际运行的行为。
+    internal BehaviorSlots Current => current;
+
+    // 报告帧末已获准的接管，使一次性输入保留到下一帧的实际进入。
+    internal bool IsScheduled(BehaviorBase behavior) => next.Contains(behavior);
+
     // 接收角色的默认下半身行为和按审批顺序排列的候选行为。
     public BehaviorSystem(BehaviorBase defaultLowerBodyBehavior, params BehaviorBase[] candidates)
     {

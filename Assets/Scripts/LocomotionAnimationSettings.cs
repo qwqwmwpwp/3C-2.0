@@ -35,6 +35,36 @@ public sealed class LocomotionAnimationSettings
         }
     }
 
+    // 从本脚初次触地到踩实、抬跟和离地的时刻，单位为到对侧触地的单步数。
+    [Serializable]
+    public struct SupportTiming
+    {
+        public float Flat, Heel, Off;
+
+        // 将源 FBX 的逐帧接触边界换算为物理步相。
+        internal SupportTiming(float flat, float heel, float off, float framesPerStep)
+        {
+            Flat = flat / framesPerStep;
+            Heel = heel / framesPerStep;
+            Off = off / framesPerStep;
+        }
+    }
+
+    // Walk 左 9/11/19/24 帧、右 24/25/下一圈 5/9 帧；Run 支撑期短于单步。
+    public SupportTiming WalkLeft = new SupportTiming(2, 10, 15, 15);
+    public SupportTiming WalkRight = new SupportTiming(1, 11, 15, 15);
+    public SupportTiming RunLeft = new SupportTiming(1, 3, 5, 9);
+    public SupportTiming RunRight = new SupportTiming(1, 3, 5, 9);
+
+    // 缺少新标定的旧序列化资源使用同一素材的默认支撑区间。
+    internal SupportTiming Support(bool left, bool running)
+    {
+        SupportTiming value = running ? (left ? RunLeft : RunRight) : (left ? WalkLeft : WalkRight);
+        if (value.Off <= 0f)
+            return running ? new SupportTiming(1, 3, 5, 9) : new SupportTiming(2, 10, 15, 15);
+        return value;
+    }
+
     // Erika 走路在第 30 帧完成循环，Unity 导入范围为第 0–34 帧。
     public ClipCycle Walk = new ClipCycle(9, 24, 30, 34);
     public ClipCycle Run = new ClipCycle(6, 15, 18, 18);

@@ -1,12 +1,12 @@
 using System;
 
-// 接管角色下半身，在进入待机时请求播放待机动画。
+// 在下半身空闲时接管槽位，进入时提交一次待机播放请求。
 public class IdleBehavior : BehaviorBase
 {
-    private readonly AnimationSystem animation;
+    private readonly IBehaviorAnimation animation;
 
-    // 将待机行为绑定到下半身槽位和本角色的动画系统。
-    public IdleBehavior(AnimationSystem animation) : base(BehaviorParts.LowerBody)
+    // 将待机绑定到下半身及本行为独立的动画请求入口。
+    public IdleBehavior(IBehaviorAnimation animation) : base(BehaviorParts.LowerBody)
     {
         this.animation = animation ?? throw new ArgumentNullException(nameof(animation));
     }
@@ -23,7 +23,7 @@ public class IdleBehavior : BehaviorBase
         return request.IsInterruption;
     }
 
-    // 实际取得下半身控制权时请求播放待机。
+    // 取得下半身槽位后提交待机目标，持续待机沿用已经开始的播放。
     protected override void OnStart()
     {
         animation.TryPlay("Idle");

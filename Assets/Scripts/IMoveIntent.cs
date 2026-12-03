@@ -12,3 +12,10 @@ public interface IMoveIntent
     // 是否按住跑步动作。
     bool RunRequested { get; }
 }
+
+// 提供最近一次有效按下，供跨帧接管的移动行为按序号消费。
+internal interface IMovePress
+{
+    ulong PressSequence { get; }
+    Vector3 PressInput { get; } // 保留世界方向与摇杆幅度，供帧间点按施力。
+}
